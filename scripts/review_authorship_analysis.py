@@ -48,15 +48,40 @@ STYLE_CANDIDATE_TERMS = [
 ]
 
 
+def load_recent_reviews(
+    data_dir: str | Path,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Load recent review CSVs from a directory, with exclusion and schema audits."""
+    data_dir = Path(data_dir)
+    if not data_dir.is_dir():
+        raise FileNotFoundError(f"Recent review directory does not exist: {data_dir}")
+
+    review_paths = {
+        period: data_dir / Path(member).name
+        for period, member in RECENT_REVIEW_FILES.items()
+    }
+    missing_files = [path.name for path in review_paths.values() if not path.is_file()]
+    if missing_files:
+        raise FileNotFoundError(
+            f"{data_dir} is missing expected review files: {sorted(missing_files)}"
+        )
+
+    tables = {
+        period: (path.name, pd.read_csv(path))
+        for period, path in review_paths.items()
+    }
+    return _prepare_recent_reviews(
+        tables, data_dir, source_field="data_directory", row_count_field="input_rows"
+    )
+
+
 def load_recent_review_archive(
     archive_path: str | Path,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Load single-album review texts and report archive coverage and schema."""
+    """Load a legacy ZIP archive using the same validation as the CSV loader."""
     archive_path = Path(archive_path)
-    review_tables = []
-    audit_rows = []
-    all_columns = set()
-
+    tables = {}
+    extra_columns = set()
     with zipfile.ZipFile(archive_path) as archive:
         archive_names = set(archive.namelist())
         missing_files = set(RECENT_REVIEW_FILES.values()).difference(archive_names)
@@ -64,64 +89,77 @@ def load_recent_review_archive(
             raise ValueError(
                 f"Archive is missing expected review files: {sorted(missing_files)}"
             )
-
         for period, member in RECENT_REVIEW_FILES.items():
             with archive.open(member) as csv_file:
-                data = pd.read_csv(csv_file)
-            missing_columns = REQUIRED_COLUMNS.difference(data.columns)
-            if missing_columns:
-                raise ValueError(
-                    f"{member} is missing required columns: {sorted(missing_columns)}"
-                )
-
-            all_columns.update(data.columns)
-            multi_album = (
-                data["multi_album_review"]
-                .astype("string")
-                .str.strip()
-                .str.lower()
-                .isin({"1", "true", "yes"})
-                if "multi_album_review" in data
-                else pd.Series(False, index=data.index)
-            )
-            data["reviewdate"] = pd.to_datetime(data["reviewdate"], errors="coerce")
-            data["score"] = pd.to_numeric(data["score"], errors="coerce")
-            data["review"] = data["review"].fillna("").astype(str).str.strip()
-            data["reviewauthor"] = data["reviewauthor"].fillna("").astype(str).str.strip()
-
-            valid = (
-                data["reviewdate"].notna()
-                & data["score"].notna()
-                & data["review"].ne("")
-                & data["reviewauthor"].ne("")
-            )
-            usable = ~multi_album & valid
-            usable_data = data.loc[usable].copy()
-            usable_data["collection_period"] = period
-            review_tables.append(usable_data)
-
-            audit_rows.append(
-                {
-                    "period": period,
-                    "source_file": Path(member).name,
-                    "archive_rows": len(data),
-                    "multi_album_rows_excluded": int(multi_album.sum()),
-                    "other_invalid_rows_excluded": int((~multi_album & ~valid).sum()),
-                    "usable_single_album_reviews": len(usable_data),
-                    "unique_authors": usable_data["reviewauthor"].nunique(),
-                    "first_review_date": usable_data["reviewdate"].min(),
-                    "last_review_date": usable_data["reviewdate"].max(),
-                }
-            )
-
-        metadata_members = [
+                tables[period] = (Path(member).name, pd.read_csv(csv_file))
+        for member in (
             "pitchfork_collection/metadata_2023.csv",
             "pitchfork_collection/metadata_2024_present.csv",
-        ]
-        for member in metadata_members:
+        ):
             if member in archive_names:
                 with archive.open(member) as csv_file:
-                    all_columns.update(pd.read_csv(csv_file, nrows=0).columns)
+                    extra_columns.update(pd.read_csv(csv_file, nrows=0).columns)
+
+    return _prepare_recent_reviews(
+        tables, archive_path, source_field="archive_path", row_count_field="archive_rows",
+        extra_columns=extra_columns,
+    )
+
+
+def _prepare_recent_reviews(
+    tables, source_path, *, source_field, row_count_field, extra_columns=(),
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Validate review tables and keep the same analysis cohort for either input."""
+    review_tables = []
+    audit_rows = []
+    all_columns = set(extra_columns)
+
+    for period, (filename, data) in tables.items():
+        missing_columns = REQUIRED_COLUMNS.difference(data.columns)
+        if missing_columns:
+            raise ValueError(
+                f"{filename} is missing required columns: {sorted(missing_columns)}"
+            )
+
+        all_columns.update(data.columns)
+        multi_album = (
+            data["multi_album_review"]
+            .astype("string")
+            .str.strip()
+            .str.lower()
+            .isin({"1", "true", "yes"})
+            if "multi_album_review" in data
+            else pd.Series(False, index=data.index)
+        )
+        data["reviewdate"] = pd.to_datetime(data["reviewdate"], errors="coerce")
+        data["score"] = pd.to_numeric(data["score"], errors="coerce")
+        data["review"] = data["review"].fillna("").astype(str).str.strip()
+        data["reviewauthor"] = data["reviewauthor"].fillna("").astype(str).str.strip()
+
+        valid = (
+            data["reviewdate"].notna()
+            & data["score"].notna()
+            & data["review"].ne("")
+            & data["reviewauthor"].ne("")
+        )
+        usable = ~multi_album & valid
+        usable_data = data.loc[usable].copy()
+        usable_data["collection_period"] = period
+        review_tables.append(usable_data)
+
+        audit_rows.append(
+            {
+                "period": period,
+                "source_file": filename,
+                row_count_field: len(data),
+                "multi_album_rows_excluded": int(multi_album.sum()),
+                "other_invalid_rows_excluded": int((~multi_album & ~valid).sum()),
+                "usable_single_album_reviews": len(usable_data),
+                "unique_authors": usable_data["reviewauthor"].nunique(),
+                "first_review_date": usable_data["reviewdate"].min(),
+                "last_review_date": usable_data["reviewdate"].max(),
+            }
+        )
 
     recent = pd.concat(review_tables, ignore_index=True)
     duplicate_urls = recent["review_url"].duplicated(keep=False)
@@ -145,7 +183,7 @@ def load_recent_review_archive(
                 "Spotify_audio_feature_columns": (
                     ", ".join(feature_columns) if feature_columns else "None found"
                 ),
-                "archive_path": str(archive_path),
+                source_field: str(source_path),
             }
         ]
     )
